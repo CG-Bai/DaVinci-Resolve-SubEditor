@@ -3,6 +3,11 @@
 > 达芬奇（DaVinci Resolve）实时字幕看板 `SubViewer.lua` + 独立字幕快捷键助手 `ResolveSubHotkeys.exe`  
 > **无需安装 Python、无需安装 AutoHotkey，任何 Windows 10 / 11 电脑下载即用！**
 
+## 界面预览
+
+![字幕实时看板](image/image%2001.png)
+![字幕快捷键租售](image/image%2002.png)
+
 ---
 
 ## ✨ 核心亮点
