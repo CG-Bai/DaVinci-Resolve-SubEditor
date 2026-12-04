@@ -1,0 +1,18 @@
+# 个人校准与本地运行配置（避免不同分辨率电脑互相覆盖）
+ResolveSubHotkeys.ini
+*.cfg
+*.log
+*.tmp
+
+# Windows 系统缓存与压缩包
+Thumbs.db
+Desktop.ini
+*.zip
+*.7z
+*.rar
+
+# IDE / 编辑器临时文件
+.vscode/
+.idea/
+*.user
+*.suo
