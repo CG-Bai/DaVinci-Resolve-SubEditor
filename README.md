@@ -5,8 +5,16 @@
 
 ## 界面预览
 
-![字幕实时看板](image/image%2001.png)
-![字幕快捷键租售](image/image%2002.png)
+<table>
+  <tr>
+    <td width="55%">
+      <img src="image/image%2001.png" width="100%" alt="达芬奇实时字幕看板" />
+    </td>
+    <td width="45%">
+      <img src="image/image%2002.png" width="100%" alt="独立字幕快捷键助手" />
+    </td>
+  </tr>
+</table>
 
 ---
 
