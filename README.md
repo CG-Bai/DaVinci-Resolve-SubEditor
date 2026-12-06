@@ -1,4 +1,4 @@
-# DaVinci Resolve SubEditor（全免安装版）
+# DaVinci Resolve SubEditor
 
 > 达芬奇（DaVinci Resolve）实时字幕看板 `SubViewer.lua` + 独立字幕快捷键助手 `ResolveSubHotkeys.exe`  
 
