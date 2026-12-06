@@ -12,10 +12,28 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using System.Xml;
 using Microsoft.Win32;
+
+[assembly: AssemblyTitle("达芬奇字幕快捷键助手 V4.3 (DaVinci Resolve SubEditor)")]
+[assembly: AssemblyDescription("DaVinci Resolve 实时字幕看板与多字幕区域解析/快捷键助手")]
+[assembly: AssemblyConfiguration("")]
+[assembly: AssemblyCompany("CG-Bai")]
+[assembly: AssemblyProduct("DaVinci Resolve SubEditor")]
+[assembly: AssemblyCopyright("Copyright © 2026 CG-Bai. MIT License.")]
+[assembly: AssemblyTrademark("")]
+[assembly: AssemblyCulture("")]
+[assembly: AssemblyVersion("4.3.0.0")]
+[assembly: AssemblyFileVersion("4.3.0.0")]
+[assembly: AssemblyInformationalVersion("4.3.0")]
 
 namespace ResolveSubHotkeysApp
 {
+    internal static class AppInfo
+    {
+        public const string Version = "V4.3";
+        public const string FileVersion = "4.3.0.0";
+    }
     internal static class NativeMethods
     {
         public const int WH_KEYBOARD_LL = 13;
@@ -203,6 +221,8 @@ namespace ResolveSubHotkeysApp
         {
             try
             {
+                string wantTlUid = "";
+                string wantTlName = "";
                 List<AnchorSpec> anchors = new List<AnchorSpec>();
                 List<PatchSpec> patches = new List<PatchSpec>();
 
@@ -211,7 +231,12 @@ namespace ResolveSubHotkeysApp
                 {
                     if (string.IsNullOrEmpty(rawLine)) continue;
                     string[] cols = rawLine.Split('\t');
-                    if (cols[0] == "ANCHOR" && cols.Length >= 3)
+                    if (cols[0] == "TIMELINE" && cols.Length >= 3)
+                    {
+                        wantTlUid = NormUid(cols[1]);
+                        wantTlName = cols[2].Trim();
+                    }
+                    else if (cols[0] == "ANCHOR" && cols.Length >= 3)
                     {
                         AnchorSpec a = new AnchorSpec();
                         a.Uid = NormUid(cols[1]);
@@ -265,7 +290,7 @@ namespace ResolveSubHotkeysApp
                         }
 
                         int matched;
-                        int score = ScoreSeqXml(xml, anchors, out matched);
+                        int score = ScoreSeqXml(xml, wantTlUid, wantTlName, anchors, out matched);
                         if (score > bestScore)
                         {
                             bestScore = score;
@@ -275,7 +300,7 @@ namespace ResolveSubHotkeysApp
                         }
                     }
 
-                    if (chosenEntryName == null || bestMatched <= 0)
+                    if (chosenEntryName == null || (bestMatched <= 0 && bestScore < 0))
                         throw new InvalidOperationException("无法在 DRT 中定位当前时间线的 SeqContainer XML");
 
                     int vecStart = chosenXml.IndexOf("<SubtitleTrackVec>", StringComparison.Ordinal);
@@ -455,15 +480,26 @@ namespace ResolveSubHotkeysApp
             return list;
         }
 
-        private static int ScoreSeqXml(string xml, List<AnchorSpec> anchors, out int matched)
+        private static int ScoreSeqXml(string xml, string wantTlUid, string wantTlName, List<AnchorSpec> anchors, out int matched)
         {
             matched = 0;
             int vs = xml.IndexOf("<SubtitleTrackVec>", StringComparison.Ordinal);
             int ve = xml.IndexOf("</SubtitleTrackVec>", StringComparison.Ordinal);
             if (vs < 0 || ve < 0 || ve <= vs) return -999999;
 
+            int bonus = 0;
+            if (!string.IsNullOrEmpty(wantTlUid) && xml.IndexOf(wantTlUid, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                bonus += 100000;
+                matched = Math.Max(matched, 1);
+            }
+            if (!string.IsNullOrEmpty(wantTlName) && xml.IndexOf("<Name>" + wantTlName + "</Name>", StringComparison.Ordinal) >= 0)
+            {
+                bonus += 20000;
+            }
+
             List<SubBlock> blocks = ParseSubBlocks(xml.Substring(vs, ve - vs));
-            if (anchors.Count == 0) return blocks.Count;
+            if (anchors.Count == 0) return bonus + blocks.Count;
 
             Dictionary<string, int> uidPool = new Dictionary<string, int>();
             Dictionary<int, int> stPool = new Dictionary<int, int>();
@@ -490,9 +526,1590 @@ namespace ResolveSubHotkeysApp
                 }
             }
 
-            matched = Math.Max(uidMatched, stMatched);
+            matched = Math.Max(matched, Math.Max(uidMatched, stMatched));
             int penalty = Math.Abs(blocks.Count - anchors.Count);
-            return uidMatched * 5000 + stMatched * 1000 - penalty * 10;
+            return bonus + uidMatched * 5000 + stMatched * 1000 - penalty * 10;
+        }
+    }
+
+    // ─────────────── 零依赖 RFC-8878 Zstandard 解码器与多字幕区域 DRT 解析引擎 ───────────────
+
+    internal static class ZstdDecoder
+    {
+        private static readonly int[] LL_Base = new int[] {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
+            8192, 16384, 32768, 65536
+        };
+        private static readonly int[] LL_Bits = new int[] {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12,
+            13, 14, 15, 16
+        };
+        private static readonly short[] LL_DefaultNorm = new short[] {
+            4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+            -1, -1, -1, -1
+        };
+
+        private static readonly int[] ML_Base = new int[] {
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+            35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051,
+            4099, 8195, 16387, 32771, 65539
+        };
+        private static readonly int[] ML_Bits = new int[] {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11,
+            12, 13, 14, 15, 16
+        };
+        private static readonly short[] ML_DefaultNorm = new short[] {
+            1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+            -1, -1, -1, -1, -1
+        };
+
+        private static readonly short[] OF_DefaultNorm = new short[] {
+            1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
+        };
+
+        private sealed class FseEntry
+        {
+            public byte Symbol;
+            public byte NumBits;
+            public ushort BaseState;
+        }
+
+        private sealed class FseTable
+        {
+            public int TableLog;
+            public FseEntry[] Entries;
+        }
+
+        private sealed class HufTable
+        {
+            public int MaxBits;
+            public byte[] Symbols;
+            public byte[] NumBits;
+        }
+
+        private struct BackwardBitReader
+        {
+            private byte[] _buf;
+            private int _start;
+            private int _bitPos;
+
+            public int BitsRemaining { get { return _bitPos; } }
+
+            public BackwardBitReader(byte[] buf, int start, int len)
+            {
+                if (len <= 0) throw new InvalidDataException("Empty backward bitstream");
+                _buf = buf;
+                _start = start;
+                byte last = buf[start + len - 1];
+                if (last == 0) throw new InvalidDataException("Invalid backward bitstream sentinel");
+                int hb = HighestBit(last);
+                _bitPos = (len - 1) * 8 + hb;
+            }
+
+            public uint ReadBits(int count)
+            {
+                if (count <= 0) return 0;
+                int low = _bitPos - count;
+                if (low >= 0)
+                {
+                    _bitPos = low;
+                    return ExtractBits(low, count);
+                }
+                int avail = _bitPos;
+                _bitPos = 0;
+                if (avail <= 0) return 0;
+                uint top = ExtractBits(0, avail);
+                return top << (count - avail);
+            }
+
+            public uint PeekTopBits(int count)
+            {
+                if (count <= 0 || _bitPos <= 0) return 0;
+                int low = _bitPos - count;
+                if (low >= 0)
+                    return ExtractBits(low, count);
+                uint top = ExtractBits(0, _bitPos);
+                return top << (count - _bitPos);
+            }
+
+            public void ConsumeBits(int count)
+            {
+                _bitPos -= count;
+            }
+
+            private uint ExtractBits(int lowBit, int count)
+            {
+                int byteIdx = _start + (lowBit >> 3);
+                int shift = lowBit & 7;
+                ulong acc = 0;
+                int maxRead = Math.Min(8, _buf.Length - byteIdx);
+                for (int i = 0; i < maxRead; i++)
+                {
+                    acc |= ((ulong)_buf[byteIdx + i]) << (i * 8);
+                }
+                ulong mask = (count == 32) ? 0xFFFFFFFFUL : ((1UL << count) - 1UL);
+                return (uint)((acc >> shift) & mask);
+            }
+        }
+
+        private static int HighestBit(int v)
+        {
+            int r = 0;
+            while ((v >>= 1) != 0) r++;
+            return r;
+        }
+
+        private static uint ReadForwardBits(byte[] buf, int bitOffset, int count)
+        {
+            if (count <= 0) return 0;
+            int byteIdx = bitOffset >> 3;
+            int shift = bitOffset & 7;
+            ulong acc = 0;
+            int maxRead = Math.Min(8, buf.Length - byteIdx);
+            for (int i = 0; i < maxRead; i++)
+            {
+                acc |= ((ulong)buf[byteIdx + i]) << (i * 8);
+            }
+            ulong mask = (count == 32) ? 0xFFFFFFFFUL : ((1UL << count) - 1UL);
+            return (uint)((acc >> shift) & mask);
+        }
+
+        private static FseTable BuildFseTableFromNorm(short[] norm, int maxSym, int tableLog)
+        {
+            int tableSize = 1 << tableLog;
+            int tableMask = tableSize - 1;
+            int step = (tableSize >> 1) + (tableSize >> 3) + 3;
+
+            FseEntry[] entries = new FseEntry[tableSize];
+            for (int i = 0; i < tableSize; i++) entries[i] = new FseEntry();
+
+            int[] symbolNext = new int[maxSym + 1];
+            int highThreshold = tableSize - 1;
+
+            for (int s = 0; s <= maxSym; s++)
+            {
+                if (norm[s] == -1)
+                {
+                    entries[highThreshold].Symbol = (byte)s;
+                    highThreshold--;
+                    symbolNext[s] = 1;
+                }
+                else
+                {
+                    symbolNext[s] = norm[s];
+                }
+            }
+
+            int pos = 0;
+            for (int s = 0; s <= maxSym; s++)
+            {
+                int c = norm[s];
+                if (c <= 0) continue;
+                for (int i = 0; i < c; i++)
+                {
+                    entries[pos].Symbol = (byte)s;
+                    do
+                    {
+                        pos = (pos + step) & tableMask;
+                    }
+                    while (pos > highThreshold);
+                }
+            }
+            if (pos != 0) throw new InvalidDataException("FSE table position mismatch");
+
+            for (int u = 0; u < tableSize; u++)
+            {
+                byte s = entries[u].Symbol;
+                int nextState = symbolNext[s]++;
+                int nbBits = tableLog - HighestBit(nextState);
+                entries[u].NumBits = (byte)nbBits;
+                entries[u].BaseState = (ushort)((nextState << nbBits) - tableSize);
+            }
+
+            FseTable t = new FseTable();
+            t.TableLog = tableLog;
+            t.Entries = entries;
+            return t;
+        }
+
+        private static FseTable BuildRleFseTable(byte symbol)
+        {
+            FseTable t = new FseTable();
+            t.TableLog = 0;
+            FseEntry e = new FseEntry();
+            e.Symbol = symbol;
+            e.NumBits = 0;
+            e.BaseState = 0;
+            t.Entries = new FseEntry[] { e };
+            return t;
+        }
+
+        private static FseTable ReadFseTable(byte[] buf, ref int pos, int endPos, int maxSymAllowed, int maxLogAllowed)
+        {
+            int bitPos = pos * 8;
+            int endBits = endPos * 8;
+            if (bitPos + 4 > endBits) throw new InvalidDataException("FSE header truncated");
+
+            int tableLog = (int)ReadForwardBits(buf, bitPos, 4) + 5;
+            bitPos += 4;
+            if (tableLog > maxLogAllowed) throw new InvalidDataException("FSE tableLog exceeds max");
+
+            int remaining = (1 << tableLog) + 1;
+            int threshold = 1 << tableLog;
+            int nbBits = tableLog + 1;
+
+            short[] norm = new short[maxSymAllowed + 1];
+            int sym = 0;
+            bool prevZero = false;
+
+            while (remaining > 1 && sym <= maxSymAllowed)
+            {
+                if (prevZero)
+                {
+                    while (true)
+                    {
+                        uint rpt = ReadForwardBits(buf, bitPos, 2);
+                        bitPos += 2;
+                        sym += (int)rpt;
+                        if (rpt < 3) break;
+                    }
+                    if (sym > maxSymAllowed) break;
+                }
+
+                int max = (2 * threshold - 1) - remaining;
+                uint small = ReadForwardBits(buf, bitPos, nbBits - 1);
+                int count;
+                if ((int)small < max)
+                {
+                    bitPos += nbBits - 1;
+                    count = (int)small;
+                }
+                else
+                {
+                    uint big = ReadForwardBits(buf, bitPos, nbBits);
+                    bitPos += nbBits;
+                    count = (int)big;
+                    if (count >= threshold) count -= max;
+                }
+
+                count--;
+                remaining -= (count < 0) ? -count : count;
+                norm[sym++] = (short)count;
+                prevZero = (count == 0);
+
+                while (remaining < threshold && threshold > 1)
+                {
+                    nbBits--;
+                    threshold >>= 1;
+                }
+            }
+
+            if (remaining != 1) throw new InvalidDataException("Invalid FSE normalized sum");
+            int bytesRead = (bitPos + 7) >> 3;
+            if (bytesRead > endPos) throw new InvalidDataException("FSE header overrun");
+            pos = bytesRead;
+
+            return BuildFseTableFromNorm(norm, sym - 1, tableLog);
+        }
+
+        private static HufTable ReadHuffmanTable(byte[] buf, ref int pos, int endPos)
+        {
+            if (pos >= endPos) throw new InvalidDataException("Huffman header truncated");
+            int header = buf[pos++];
+            byte[] weights = new byte[256];
+            int numSyms = 0;
+
+            if (header < 128)
+            {
+                int compSize = header;
+                if (pos + compSize > endPos) throw new InvalidDataException("Huffman FSE weights overrun");
+                int weightsEnd = pos + compSize;
+                int fsePos = pos;
+                FseTable wtTable = ReadFseTable(buf, ref fsePos, weightsEnd, 12, 6);
+
+                BackwardBitReader br = new BackwardBitReader(buf, fsePos, weightsEnd - fsePos);
+                int state1 = (int)br.ReadBits(wtTable.TableLog);
+                int state2 = (int)br.ReadBits(wtTable.TableLog);
+
+                while (true)
+                {
+                    FseEntry e1 = wtTable.Entries[state1];
+                    weights[numSyms++] = e1.Symbol;
+                    if (br.BitsRemaining < 0) break;
+                    if (br.BitsRemaining < e1.NumBits)
+                    {
+                        FseEntry e2Final = wtTable.Entries[state2];
+                        weights[numSyms++] = e2Final.Symbol;
+                        break;
+                    }
+                    state1 = e1.BaseState + (int)br.ReadBits(e1.NumBits);
+
+                    FseEntry e2 = wtTable.Entries[state2];
+                    weights[numSyms++] = e2.Symbol;
+                    if (br.BitsRemaining < e2.NumBits)
+                    {
+                        FseEntry e1Final = wtTable.Entries[state1];
+                        weights[numSyms++] = e1Final.Symbol;
+                        break;
+                    }
+                    state2 = e2.BaseState + (int)br.ReadBits(e2.NumBits);
+
+                    if (numSyms >= 255) break;
+                }
+                pos = weightsEnd;
+            }
+            else
+            {
+                numSyms = header - 127;
+                int byteCount = (numSyms + 1) / 2;
+                if (pos + byteCount > endPos) throw new InvalidDataException("Huffman direct weights overrun");
+                for (int i = 0; i < numSyms; i++)
+                {
+                    byte b = buf[pos + (i >> 1)];
+                    weights[i] = (byte)(((i & 1) == 0) ? (b >> 4) : (b & 0x0F));
+                }
+                pos += byteCount;
+            }
+
+            int weightSum = 0;
+            for (int i = 0; i < numSyms; i++)
+            {
+                if (weights[i] > 0) weightSum += 1 << (weights[i] - 1);
+            }
+            if (weightSum <= 0) throw new InvalidDataException("Invalid Huffman weights");
+
+            int maxBits = HighestBit(weightSum) + 1;
+            int totalPower = 1 << maxBits;
+            int leftOver = totalPower - weightSum;
+            if (leftOver <= 0 || (leftOver & (leftOver - 1)) != 0)
+                throw new InvalidDataException("Huffman leftover not power of 2");
+
+            weights[numSyms] = (byte)(HighestBit(leftOver) + 1);
+            numSyms++;
+
+            int[] rankCount = new int[maxBits + 1];
+            for (int i = 0; i < numSyms; i++)
+            {
+                if (weights[i] > 0) rankCount[weights[i]]++;
+            }
+
+            int tableSize = 1 << maxBits;
+            byte[] syms = new byte[tableSize];
+            byte[] nbits = new byte[tableSize];
+
+            int[] rankIdx = new int[maxBits + 1];
+            int curIdx = 0;
+            for (int w = 1; w <= maxBits; w++)
+            {
+                rankIdx[w] = curIdx;
+                curIdx += rankCount[w] * (1 << (w - 1));
+            }
+
+            for (int s = 0; s < numSyms; s++)
+            {
+                int w = weights[s];
+                if (w == 0) continue;
+                int len = 1 << (w - 1);
+                byte nb = (byte)(maxBits + 1 - w);
+                int startIdx = rankIdx[w];
+                for (int k = 0; k < len; k++)
+                {
+                    syms[startIdx + k] = (byte)s;
+                    nbits[startIdx + k] = nb;
+                }
+                rankIdx[w] += len;
+            }
+
+            HufTable ht = new HufTable();
+            ht.MaxBits = maxBits;
+            ht.Symbols = syms;
+            ht.NumBits = nbits;
+            return ht;
+        }
+
+        private static void DecodeHuffmanStream(HufTable ht, byte[] src, int start, int len, byte[] dst, ref int dstPos, int dstEnd)
+        {
+            BackwardBitReader br = new BackwardBitReader(src, start, len);
+            int maxB = ht.MaxBits;
+            while (br.BitsRemaining > 0 && dstPos < dstEnd)
+            {
+                uint idx = br.PeekTopBits(maxB);
+                byte nb = ht.NumBits[idx];
+                dst[dstPos++] = ht.Symbols[idx];
+                br.ConsumeBits(nb);
+            }
+        }
+
+        private static FseTable ResolveSeqTable(
+            int mode, byte[] src, ref int bp, int blockEnd,
+            int maxSym, int maxLog, short[] defaultNorm, int defaultLog, ref FseTable prev)
+        {
+            if (mode == 0)
+            {
+                FseTable t = BuildFseTableFromNorm(defaultNorm, defaultNorm.Length - 1, defaultLog);
+                prev = t;
+                return t;
+            }
+            if (mode == 1)
+            {
+                FseTable t = BuildRleFseTable(src[bp++]);
+                prev = t;
+                return t;
+            }
+            if (mode == 2)
+            {
+                FseTable t = ReadFseTable(src, ref bp, blockEnd, maxSym, maxLog);
+                prev = t;
+                return t;
+            }
+            if (prev == null) throw new InvalidDataException("Missing repeat FSE table");
+            return prev;
+        }
+
+        public static byte[] Decompress(byte[] src, int maxOutputSize)
+        {
+            int pos = 0;
+            int end = src.Length;
+            List<byte> output = new List<byte>(Math.Min(Math.Max(256, src.Length * 3), maxOutputSize));
+
+            while (pos < end)
+            {
+                if (pos + 4 > end) throw new InvalidDataException("Truncated zstd magic");
+                uint magic = (uint)(src[pos] | (src[pos + 1] << 8) | (src[pos + 2] << 16) | (src[pos + 3] << 24));
+                pos += 4;
+
+                if ((magic & 0xFFFFFFF0U) == 0x184D2A50U)
+                {
+                    if (pos + 4 > end) throw new InvalidDataException("Truncated skippable frame");
+                    int skipLen = src[pos] | (src[pos + 1] << 8) | (src[pos + 2] << 16) | (src[pos + 3] << 24);
+                    pos += 4 + skipLen;
+                    continue;
+                }
+                if (magic != 0xFD2FB528U)
+                    throw new InvalidDataException("Invalid zstd magic");
+
+                byte fhd = src[pos++];
+                int fcsFlag = (fhd >> 6) & 3;
+                bool singleSeg = ((fhd >> 5) & 1) != 0;
+                bool hasChecksum = ((fhd >> 2) & 1) != 0;
+                int dictFlag = fhd & 3;
+
+                if (!singleSeg) pos++;
+                if (dictFlag == 1) pos += 1;
+                else if (dictFlag == 2) pos += 2;
+                else if (dictFlag == 3) pos += 4;
+
+                if (fcsFlag == 0)
+                {
+                    if (singleSeg) pos += 1;
+                }
+                else if (fcsFlag == 1) pos += 2;
+                else if (fcsFlag == 2) pos += 4;
+                else if (fcsFlag == 3) pos += 8;
+
+                int rep0 = 1, rep1 = 4, rep2 = 8;
+                HufTable prevHuf = null;
+                FseTable prevLL = null, prevOF = null, prevML = null;
+
+                bool lastBlock = false;
+                while (!lastBlock)
+                {
+                    if (pos + 3 > end) throw new InvalidDataException("Truncated block header");
+                    int bh = src[pos] | (src[pos + 1] << 8) | (src[pos + 2] << 16);
+                    pos += 3;
+
+                    lastBlock = (bh & 1) != 0;
+                    int blockType = (bh >> 1) & 3;
+                    int blockSize = bh >> 3;
+
+                    if (blockType == 0)
+                    {
+                        if (pos + blockSize > end) throw new InvalidDataException("Raw block overrun");
+                        if (output.Count + blockSize > maxOutputSize) throw new InvalidDataException("Output exceeds max");
+                        for (int i = 0; i < blockSize; i++) output.Add(src[pos + i]);
+                        pos += blockSize;
+                    }
+                    else if (blockType == 1)
+                    {
+                        if (pos + 1 > end) throw new InvalidDataException("RLE block overrun");
+                        if (output.Count + blockSize > maxOutputSize) throw new InvalidDataException("Output exceeds max");
+                        byte b = src[pos++];
+                        for (int i = 0; i < blockSize; i++) output.Add(b);
+                    }
+                    else if (blockType == 2)
+                    {
+                        if (pos + blockSize > end) throw new InvalidDataException("Compressed block overrun");
+                        int blockEnd = pos + blockSize;
+                        int bp = pos;
+
+                        byte lb0 = src[bp];
+                        int litType = lb0 & 3;
+                        int sizeFmt = (lb0 >> 2) & 3;
+                        byte[] literals;
+
+                        if (litType == 0 || litType == 1)
+                        {
+                            int regenSize;
+                            if (sizeFmt == 0 || sizeFmt == 2)
+                            {
+                                regenSize = lb0 >> 3;
+                                bp += 1;
+                            }
+                            else if (sizeFmt == 1)
+                            {
+                                regenSize = (lb0 >> 4) | (src[bp + 1] << 4);
+                                bp += 2;
+                            }
+                            else
+                            {
+                                regenSize = (lb0 >> 4) | (src[bp + 1] << 4) | (src[bp + 2] << 12);
+                                bp += 3;
+                            }
+
+                            literals = new byte[regenSize];
+                            if (litType == 0)
+                            {
+                                Buffer.BlockCopy(src, bp, literals, 0, regenSize);
+                                bp += regenSize;
+                            }
+                            else
+                            {
+                                byte rb = src[bp++];
+                                for (int i = 0; i < regenSize; i++) literals[i] = rb;
+                            }
+                        }
+                        else
+                        {
+                            int numStreams = (sizeFmt == 0) ? 1 : 4;
+                            int regenSize, compSize;
+                            if (sizeFmt == 0 || sizeFmt == 1)
+                            {
+                                int v = src[bp] | (src[bp + 1] << 8) | (src[bp + 2] << 16);
+                                regenSize = (v >> 4) & 0x3FF;
+                                compSize = (v >> 14) & 0x3FF;
+                                bp += 3;
+                            }
+                            else if (sizeFmt == 2)
+                            {
+                                uint v = (uint)(src[bp] | (src[bp + 1] << 8) | (src[bp + 2] << 16) | (src[bp + 3] << 24));
+                                regenSize = (int)((v >> 4) & 0x3FFF);
+                                compSize = (int)((v >> 18) & 0x3FFF);
+                                bp += 4;
+                            }
+                            else
+                            {
+                                ulong v = (ulong)src[bp] | ((ulong)src[bp + 1] << 8) | ((ulong)src[bp + 2] << 16)
+                                    | ((ulong)src[bp + 3] << 24) | ((ulong)src[bp + 4] << 32);
+                                regenSize = (int)((v >> 4) & 0x3FFFFUL);
+                                compSize = (int)((v >> 22) & 0x3FFFFUL);
+                                bp += 5;
+                            }
+
+                            int litEnd = bp + compSize;
+                            HufTable ht;
+                            if (litType == 2)
+                            {
+                                ht = ReadHuffmanTable(src, ref bp, litEnd);
+                                prevHuf = ht;
+                            }
+                            else
+                            {
+                                if (prevHuf == null) throw new InvalidDataException("Missing previous Huffman table");
+                                ht = prevHuf;
+                            }
+
+                            literals = new byte[regenSize];
+                            int dstPos = 0;
+                            if (numStreams == 1)
+                            {
+                                DecodeHuffmanStream(ht, src, bp, litEnd - bp, literals, ref dstPos, regenSize);
+                            }
+                            else
+                            {
+                                int s1 = src[bp] | (src[bp + 1] << 8);
+                                int s2 = src[bp + 2] | (src[bp + 3] << 8);
+                                int s3 = src[bp + 4] | (src[bp + 5] << 8);
+                                bp += 6;
+                                int s4 = (litEnd - bp) - s1 - s2 - s3;
+                                int chunk = (regenSize + 3) / 4;
+
+                                int t1 = Math.Min(regenSize, chunk);
+                                int t2 = Math.Min(regenSize, chunk * 2);
+                                int t3 = Math.Min(regenSize, chunk * 3);
+
+                                DecodeHuffmanStream(ht, src, bp, s1, literals, ref dstPos, t1);
+                                DecodeHuffmanStream(ht, src, bp + s1, s2, literals, ref dstPos, t2);
+                                DecodeHuffmanStream(ht, src, bp + s1 + s2, s3, literals, ref dstPos, t3);
+                                DecodeHuffmanStream(ht, src, bp + s1 + s2 + s3, s4, literals, ref dstPos, regenSize);
+                            }
+                            bp = litEnd;
+                        }
+
+                        int numSeq;
+                        byte sb0 = src[bp++];
+                        if (sb0 == 0) numSeq = 0;
+                        else if (sb0 < 128) numSeq = sb0;
+                        else if (sb0 < 255) numSeq = ((sb0 - 128) << 8) + src[bp++];
+                        else
+                        {
+                            numSeq = src[bp] + (src[bp + 1] << 8) + 0x7F00;
+                            bp += 2;
+                        }
+
+                        if (numSeq == 0)
+                        {
+                            if (output.Count + literals.Length > maxOutputSize) throw new InvalidDataException("Output exceeds max");
+                            output.AddRange(literals);
+                        }
+                        else
+                        {
+                            byte modes = src[bp++];
+                            int llMode = (modes >> 6) & 3;
+                            int ofMode = (modes >> 4) & 3;
+                            int mlMode = (modes >> 2) & 3;
+
+                            FseTable llTable = ResolveSeqTable(llMode, src, ref bp, blockEnd, 35, 9, LL_DefaultNorm, 6, ref prevLL);
+                            FseTable ofTable = ResolveSeqTable(ofMode, src, ref bp, blockEnd, 31, 8, OF_DefaultNorm, 5, ref prevOF);
+                            FseTable mlTable = ResolveSeqTable(mlMode, src, ref bp, blockEnd, 52, 9, ML_DefaultNorm, 6, ref prevML);
+
+                            BackwardBitReader seqBr = new BackwardBitReader(src, bp, blockEnd - bp);
+                            int llState = (llTable.TableLog > 0) ? (int)seqBr.ReadBits(llTable.TableLog) : 0;
+                            int ofState = (ofTable.TableLog > 0) ? (int)seqBr.ReadBits(ofTable.TableLog) : 0;
+                            int mlState = (mlTable.TableLog > 0) ? (int)seqBr.ReadBits(mlTable.TableLog) : 0;
+
+                            int litPtr = 0;
+                            for (int seq = 0; seq < numSeq; seq++)
+                            {
+                                FseEntry llE = llTable.Entries[llState];
+                                FseEntry mlE = mlTable.Entries[mlState];
+                                FseEntry ofE = ofTable.Entries[ofState];
+
+                                int ofCode = ofE.Symbol;
+                                int mlCode = mlE.Symbol;
+                                int llCode = llE.Symbol;
+
+                                int ofVal = (1 << ofCode) + (int)seqBr.ReadBits(ofCode);
+                                int mlLen = ML_Base[mlCode] + (int)seqBr.ReadBits(ML_Bits[mlCode]);
+                                int llLen = LL_Base[llCode] + (int)seqBr.ReadBits(LL_Bits[llCode]);
+
+                                int offset;
+                                if (ofVal > 3)
+                                {
+                                    offset = ofVal - 3;
+                                    rep2 = rep1;
+                                    rep1 = rep0;
+                                    rep0 = offset;
+                                }
+                                else
+                                {
+                                    int idx = ofVal - 1 + ((llLen == 0) ? 1 : 0);
+                                    if (idx == 0)
+                                    {
+                                        offset = rep0;
+                                    }
+                                    else if (idx == 1)
+                                    {
+                                        offset = rep1;
+                                        rep1 = rep0;
+                                        rep0 = offset;
+                                    }
+                                    else if (idx == 2)
+                                    {
+                                        offset = rep2;
+                                        rep2 = rep1;
+                                        rep1 = rep0;
+                                        rep0 = offset;
+                                    }
+                                    else
+                                    {
+                                        offset = rep0 - 1;
+                                        if (offset <= 0) throw new InvalidDataException("Zero repeat offset");
+                                        rep2 = rep1;
+                                        rep1 = rep0;
+                                        rep0 = offset;
+                                    }
+                                }
+
+                                if (seq < numSeq - 1)
+                                {
+                                    llState = llE.BaseState + (int)seqBr.ReadBits(llE.NumBits);
+                                    mlState = mlE.BaseState + (int)seqBr.ReadBits(mlE.NumBits);
+                                    ofState = ofE.BaseState + (int)seqBr.ReadBits(ofE.NumBits);
+                                }
+
+                                if (output.Count + llLen + mlLen > maxOutputSize)
+                                    throw new InvalidDataException("Output exceeds max");
+
+                                for (int i = 0; i < llLen; i++)
+                                    output.Add(literals[litPtr++]);
+
+                                int matchPos = output.Count - offset;
+                                if (matchPos < 0) throw new InvalidDataException("Invalid LZ match offset");
+                                for (int i = 0; i < mlLen; i++)
+                                    output.Add(output[matchPos + i]);
+                            }
+
+                            int remLit = literals.Length - litPtr;
+                            if (remLit > 0)
+                            {
+                                if (output.Count + remLit > maxOutputSize) throw new InvalidDataException("Output exceeds max");
+                                for (int i = 0; i < remLit; i++)
+                                    output.Add(literals[litPtr++]);
+                            }
+                        }
+
+                        pos = blockEnd;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException("Reserved zstd block type");
+                    }
+                }
+
+                if (hasChecksum) pos += 4;
+            }
+
+            return output.ToArray();
+        }
+    }
+
+    internal static class DrtSubtitleReader
+    {
+        private sealed class ApiTrackInfo
+        {
+            public int TrackIdx;
+            public bool Enabled;
+            public string Name;
+        }
+
+        private sealed class ApiSubItem
+        {
+            public int TrackIdx;
+            public string Uid;
+            public int Sf;
+            public int Ef;
+            public string Text;
+            public bool Matched;
+        }
+
+        private sealed class ParsedGenItem
+        {
+            public int TrackIdx;
+            public int RegionIdx;
+            public string CustomRegionName;
+            public string GroupKey;
+            public string Uid;
+            public int Sf;
+            public int Ef;
+            public string Text;
+            public bool MatchedApi;
+        }
+
+        public static string EscapeTsv(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("\\", "\\\\").Replace("\t", "\\t").Replace("\r", "\\r").Replace("\n", "\\n");
+        }
+
+        public static string UnescapeTsv(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' && i + 1 < s.Length)
+                {
+                    char n = s[++i];
+                    if (n == 't') sb.Append('\t');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 'n') sb.Append('\n');
+                    else if (n == '\\') sb.Append('\\');
+                    else { sb.Append('\\'); sb.Append(n); }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string NormUid(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Trim().ToLowerInvariant();
+        }
+
+        private static int HexNibble(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
+
+        private static byte[] HexToBytes(string hex)
+        {
+            if (string.IsNullOrEmpty(hex)) return null;
+            List<byte> outBytes = new List<byte>(hex.Length / 2);
+            int hi = -1;
+            for (int i = 0; i < hex.Length; i++)
+            {
+                int v = HexNibble(hex[i]);
+                if (v < 0) continue;
+                if (hi < 0) hi = v;
+                else
+                {
+                    outBytes.Add((byte)((hi << 4) | v));
+                    hi = -1;
+                }
+            }
+            return outBytes.ToArray();
+        }
+
+        private static byte[] UnpackContainerBlob(string hexStr)
+        {
+            byte[] raw = HexToBytes(hexStr);
+            if (raw == null || raw.Length < 9) return null;
+            byte flag = raw[8];
+            int payloadLen = raw.Length - 9;
+            byte[] payload = new byte[payloadLen];
+            Buffer.BlockCopy(raw, 9, payload, 0, payloadLen);
+
+            if (flag == 0x80) return payload;
+            if (flag == 0x81) return ZstdDecoder.Decompress(payload, 8 * 1024 * 1024);
+            return null;
+        }
+
+        private static bool ReadVarint(byte[] buf, ref int pos, out ulong val)
+        {
+            val = 0;
+            int shift = 0;
+            while (pos < buf.Length)
+            {
+                byte b = buf[pos++];
+                val |= ((ulong)(b & 0x7F)) << shift;
+                if ((b & 0x80) == 0) return true;
+                shift += 7;
+                if (shift > 63) return false;
+            }
+            return false;
+        }
+
+        private static bool LooksLikeProtoMessage(byte[] buf)
+        {
+            if (buf == null || buf.Length < 2) return false;
+            int pos = 0;
+            int seen = 0;
+            while (pos < buf.Length && seen < 3)
+            {
+                ulong tag;
+                if (!ReadVarint(buf, ref pos, out tag)) return false;
+                ulong field = tag >> 3;
+                int wt = (int)(tag & 7UL);
+                if (field == 0 || (wt != 0 && wt != 2)) return false;
+                if (wt == 2)
+                {
+                    ulong ln;
+                    if (!ReadVarint(buf, ref pos, out ln)) return false;
+                    if (ln > (ulong)(buf.Length - pos)) return false;
+                    pos += (int)ln;
+                }
+                else
+                {
+                    ulong dummy;
+                    if (!ReadVarint(buf, ref pos, out dummy)) return false;
+                }
+                seen++;
+            }
+            return seen > 0;
+        }
+
+        private static string TryExtractAnchorUtf16Text(byte[] raw)
+        {
+            if (raw == null || raw.Length < 15) return null;
+            for (int i = 0; i <= raw.Length - 15; i++)
+            {
+                if (raw[i] == 0x38 && raw[i + 1] == 0x04 && raw[i + 2] == 0x00)
+                {
+                    int p = i + 3;
+                    uint textLen = (uint)(raw[p + 4] | (raw[p + 5] << 8) | (raw[p + 6] << 16) | (raw[p + 7] << 24));
+                    int start = p + 8;
+                    if (textLen >= 4 && (textLen & 1) == 0 && start + (int)textLen <= raw.Length)
+                    {
+                        try
+                        {
+                            return Encoding.Unicode.GetString(raw, start, (int)textLen - 4);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static string SearchEffectFiltersTree(byte[] buf)
+        {
+            int pos = 0;
+            while (pos < buf.Length)
+            {
+                ulong tag;
+                if (!ReadVarint(buf, ref pos, out tag)) break;
+                ulong field = tag >> 3;
+                int wt = (int)(tag & 7UL);
+                if (field == 0) break;
+
+                if (wt == 2)
+                {
+                    ulong ln;
+                    if (!ReadVarint(buf, ref pos, out ln)) break;
+                    if (ln > (ulong)(buf.Length - pos)) break;
+                    byte[] payload = new byte[(int)ln];
+                    Buffer.BlockCopy(buf, pos, payload, 0, (int)ln);
+                    pos += (int)ln;
+
+                    if (payload.Length > 4 && LooksLikeProtoMessage(payload))
+                    {
+                        string nested = SearchEffectFiltersTree(payload);
+                        if (nested != null) return nested;
+                    }
+                    string direct = TryExtractAnchorUtf16Text(payload);
+                    if (direct != null) return direct;
+                }
+                else if (wt == 0)
+                {
+                    ulong dummy;
+                    if (!ReadVarint(buf, ref pos, out dummy)) break;
+                }
+                else
+                {
+                    string tail = TryExtractAnchorUtf16Text(buf);
+                    if (tail != null) return tail;
+                    break;
+                }
+            }
+            return TryExtractAnchorUtf16Text(buf);
+        }
+
+        private static string DecodeEffectFiltersBA(string hexStr)
+        {
+            try
+            {
+                byte[] data = UnpackContainerBlob(hexStr);
+                if (data == null) return null;
+                return SearchEffectFiltersTree(data);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string DecodeFieldsBlob(string hexStr)
+        {
+            try
+            {
+                byte[] data = UnpackContainerBlob(hexStr);
+                if (data == null) return null;
+
+                int pos = 0;
+                while (pos < data.Length)
+                {
+                    ulong tag;
+                    if (!ReadVarint(data, ref pos, out tag)) break;
+                    ulong field = tag >> 3;
+                    int wt = (int)(tag & 7UL);
+                    if (field == 0) break;
+
+                    if (wt == 0)
+                    {
+                        ulong dummy;
+                        if (!ReadVarint(data, ref pos, out dummy)) break;
+                    }
+                    else if (wt == 1)
+                    {
+                        if (pos + 8 > data.Length) break;
+                        pos += 8;
+                    }
+                    else if (wt == 5)
+                    {
+                        if (pos + 4 > data.Length) break;
+                        pos += 4;
+                    }
+                    else if (wt == 2)
+                    {
+                        ulong ln;
+                        if (!ReadVarint(data, ref pos, out ln) || ln > (ulong)(data.Length - pos)) break;
+                        int childStart = pos;
+                        int childEnd = pos + (int)ln;
+                        pos = childEnd;
+
+                        int cp = childStart;
+                        List<string> chunks = new List<string>();
+                        bool valid = true;
+                        while (cp < childEnd)
+                        {
+                            ulong ctag;
+                            if (!ReadVarint(data, ref cp, out ctag)) { valid = false; break; }
+                            ulong cfield = ctag >> 3;
+                            int cwt = (int)(ctag & 7UL);
+                            if (cfield == 0) { valid = false; break; }
+
+                            if (cwt == 0)
+                            {
+                                ulong dummy;
+                                if (!ReadVarint(data, ref cp, out dummy)) { valid = false; break; }
+                            }
+                            else if (cwt == 1)
+                            {
+                                if (cp + 8 > childEnd) { valid = false; break; }
+                                cp += 8;
+                            }
+                            else if (cwt == 5)
+                            {
+                                if (cp + 4 > childEnd) { valid = false; break; }
+                                cp += 4;
+                            }
+                            else if (cwt == 2)
+                            {
+                                ulong cln;
+                                if (!ReadVarint(data, ref cp, out cln) || cln > (ulong)(childEnd - cp)) { valid = false; break; }
+                                if (cfield == 14)
+                                {
+                                    try
+                                    {
+                                        UTF8Encoding strictUtf8 = new UTF8Encoding(false, true);
+                                        chunks.Add(strictUtf8.GetString(data, cp, (int)cln));
+                                    }
+                                    catch
+                                    {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                cp += (int)cln;
+                            }
+                            else
+                            {
+                                valid = false;
+                                break;
+                            }
+                        }
+
+                        if (valid && chunks.Count > 0)
+                            return string.Join("", chunks.ToArray());
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string ReadDirectChildText(XmlElement parent, string tagName)
+        {
+            if (parent == null) return null;
+            foreach (XmlNode n in parent.ChildNodes)
+            {
+                if (n.NodeType == XmlNodeType.Element && string.Equals(n.Name, tagName, StringComparison.Ordinal))
+                {
+                    return n.InnerText;
+                }
+            }
+            return null;
+        }
+
+        private static string ExtractGeneratorText(XmlElement gen)
+        {
+            string efHex = ReadDirectChildText(gen, "EffectFiltersBA");
+            if (!string.IsNullOrEmpty(efHex))
+            {
+                string t = DecodeEffectFiltersBA(efHex);
+                if (t != null) return t;
+            }
+
+            string fbHex = ReadDirectChildText(gen, "FieldsBlob");
+            if (!string.IsNullOrEmpty(fbHex))
+            {
+                string t = DecodeFieldsBlob(fbHex);
+                if (t != null) return t;
+            }
+
+            string nm = ReadDirectChildText(gen, "Name");
+            return nm ?? "";
+        }
+
+        private static int ScoreCandidateXml(string xml, string wantTlUid, string wantTlName, List<ApiSubItem> apiItems)
+        {
+            int vs = xml.IndexOf("<SubtitleTrackVec>", StringComparison.Ordinal);
+            int ve = xml.IndexOf("</SubtitleTrackVec>", StringComparison.Ordinal);
+            if (vs < 0 || ve < 0 || ve <= vs) return -999999;
+
+            int score = 0;
+            if (!string.IsNullOrEmpty(wantTlUid) && xml.IndexOf(wantTlUid, StringComparison.OrdinalIgnoreCase) >= 0)
+                score += 100000;
+            if (!string.IsNullOrEmpty(wantTlName) && xml.IndexOf("<Name>" + wantTlName + "</Name>", StringComparison.Ordinal) >= 0)
+                score += 25000;
+
+            string subBody = xml.Substring(vs, ve - vs);
+            foreach (ApiSubItem it in apiItems)
+            {
+                if (!string.IsNullOrEmpty(it.Uid) && subBody.IndexOf(it.Uid, StringComparison.OrdinalIgnoreCase) >= 0)
+                    score += 5000;
+                else if (subBody.IndexOf("<Start>" + it.Sf.ToString() + "</Start>", StringComparison.Ordinal) >= 0)
+                    score += 500;
+            }
+
+            int genCount = 0;
+            int searchIdx = 0;
+            while ((searchIdx = subBody.IndexOf("<Sm2TiGenerator", searchIdx, StringComparison.Ordinal)) >= 0)
+            {
+                genCount++;
+                searchIdx += 15;
+            }
+            score += genCount * 5;
+            return score;
+        }
+
+        private static string DetectScalarRegionTag(XmlElement gen)
+        {
+            foreach (XmlAttribute attr in gen.Attributes)
+            {
+                string an = attr.Name.ToLowerInvariant();
+                if (an.Contains("region") || an.Contains("subtrack") || an.Contains("stream") || an.Contains("slot") || an.Contains("layer"))
+                    return attr.Name + "=" + attr.Value;
+            }
+            foreach (XmlNode child in gen.ChildNodes)
+            {
+                if (child.NodeType != XmlNodeType.Element) continue;
+                string cn = child.Name.ToLowerInvariant();
+                if (cn == "regionindex" || cn == "regionidx" || cn == "regionid" || cn == "region"
+                    || cn == "subtrackindex" || cn == "subtrackidx" || cn == "subtrack"
+                    || cn == "streamidx" || cn == "streamindex" || cn == "slotidx" || cn == "layeridx")
+                {
+                    if (!child.HasChildNodes || (child.ChildNodes.Count == 1 && child.FirstChild.NodeType == XmlNodeType.Text))
+                        return child.Name + "=" + (child.InnerText ?? "").Trim();
+                }
+            }
+            return "";
+        }
+
+        public static int Run(string drtIn, string specPath, string outPath, string statusPath)
+        {
+            try
+            {
+                string wantTlUid = "";
+                string wantTlName = "";
+                Dictionary<int, ApiTrackInfo> apiTracks = new Dictionary<int, ApiTrackInfo>();
+                List<ApiSubItem> allApiItems = new List<ApiSubItem>();
+                Dictionary<string, ApiSubItem> apiByUid = new Dictionary<string, ApiSubItem>();
+
+                if (File.Exists(specPath))
+                {
+                    string[] specLines = File.ReadAllLines(specPath, Encoding.UTF8);
+                    foreach (string rawLine in specLines)
+                    {
+                        if (string.IsNullOrEmpty(rawLine)) continue;
+                        string[] cols = rawLine.Split('\t');
+                        if (cols[0] == "TIMELINE" && cols.Length >= 3)
+                        {
+                            wantTlUid = NormUid(cols[1]);
+                            wantTlName = UnescapeTsv(cols[2]);
+                        }
+                        else if (cols[0] == "TRACK" && cols.Length >= 4)
+                        {
+                            int tidx;
+                            if (int.TryParse(cols[1], out tidx))
+                            {
+                                ApiTrackInfo ti = new ApiTrackInfo();
+                                ti.TrackIdx = tidx;
+                                ti.Enabled = (cols[2] == "1");
+                                ti.Name = UnescapeTsv(cols[3]);
+                                apiTracks[tidx] = ti;
+                            }
+                        }
+                        else if (cols[0] == "API_ITEM" && cols.Length >= 6)
+                        {
+                            int tidx, sf, ef;
+                            if (int.TryParse(cols[1], out tidx) && int.TryParse(cols[3], out sf) && int.TryParse(cols[4], out ef))
+                            {
+                                ApiSubItem ai = new ApiSubItem();
+                                ai.TrackIdx = tidx;
+                                ai.Uid = NormUid(cols[2]);
+                                ai.Sf = sf;
+                                ai.Ef = ef;
+                                ai.Text = UnescapeTsv(cols[5]);
+                                allApiItems.Add(ai);
+                                if (!string.IsNullOrEmpty(ai.Uid) && !apiByUid.ContainsKey(ai.Uid))
+                                    apiByUid[ai.Uid] = ai;
+                            }
+                        }
+                    }
+                }
+
+                string chosenXml = null;
+                int bestScore = int.MinValue;
+
+                using (ZipArchive zin = ZipFile.OpenRead(drtIn))
+                {
+                    foreach (ZipArchiveEntry entry in zin.Entries)
+                    {
+                        if (!entry.FullName.StartsWith("SeqContainer/", StringComparison.OrdinalIgnoreCase)
+                            || !entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string xml;
+                        using (StreamReader sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                        {
+                            xml = sr.ReadToEnd();
+                        }
+
+                        int sc = ScoreCandidateXml(xml, wantTlUid, wantTlName, allApiItems);
+                        if (sc > bestScore)
+                        {
+                            bestScore = sc;
+                            chosenXml = xml;
+                        }
+                    }
+                }
+
+                if (chosenXml == null || bestScore <= -900000)
+                    throw new InvalidOperationException("DRT 中未找到包含 SubtitleTrackVec 的时间线 XML");
+
+                XmlDocument doc = new XmlDocument();
+                doc.XmlResolver = null;
+                doc.LoadXml(chosenXml);
+
+                XmlNodeList vecList = doc.GetElementsByTagName("SubtitleTrackVec");
+                if (vecList == null || vecList.Count == 0)
+                    throw new InvalidOperationException("XML 中缺少 SubtitleTrackVec 节点");
+
+                XmlElement subVec = (XmlElement)vecList[0];
+                List<XmlElement> rawTrackElems = new List<XmlElement>();
+                bool hasDirectGen = false;
+                foreach (XmlNode ch in subVec.ChildNodes)
+                {
+                    if (ch.NodeType == XmlNodeType.Element)
+                    {
+                        if (ch.Name == "Sm2TiGenerator") hasDirectGen = true;
+                        rawTrackElems.Add((XmlElement)ch);
+                    }
+                }
+
+                if (hasDirectGen)
+                {
+                    rawTrackElems.Clear();
+                    rawTrackElems.Add(subVec);
+                }
+
+                Dictionary<XmlNode, int> containerIds = new Dictionary<XmlNode, int>();
+                int nextContainerId = 1;
+
+                Dictionary<int, List<ParsedGenItem>> itemsByTrack = new Dictionary<int, List<ParsedGenItem>>();
+                int frameOffset = 0;
+                bool offsetDetermined = false;
+
+                for (int tPos = 0; tPos < rawTrackElems.Count; tPos++)
+                {
+                    XmlElement trackEl = rawTrackElems[tPos];
+                    XmlNodeList gens = (trackEl.Name == "Sm2TiGenerator")
+                        ? doc.GetElementsByTagName("Sm2TiGenerator")
+                        : trackEl.GetElementsByTagName("Sm2TiGenerator");
+
+                    int mappedTrackIdx = tPos + 1;
+                    for (int gi = 0; gi < gens.Count; gi++)
+                    {
+                        XmlElement g = (XmlElement)gens[gi];
+                        string guid = NormUid(g.GetAttribute("DbId"));
+                        if (!string.IsNullOrEmpty(guid) && apiByUid.ContainsKey(guid))
+                        {
+                            mappedTrackIdx = apiByUid[guid].TrackIdx;
+                            break;
+                        }
+                    }
+                    if (apiTracks.Count == 1 && rawTrackElems.Count > 1 && !apiTracks.ContainsKey(mappedTrackIdx))
+                    {
+                        mappedTrackIdx = 1;
+                    }
+
+                    if (!itemsByTrack.ContainsKey(mappedTrackIdx))
+                        itemsByTrack[mappedTrackIdx] = new List<ParsedGenItem>();
+
+                    for (int gi = 0; gi < gens.Count; gi++)
+                    {
+                        XmlElement gen = (XmlElement)gens[gi];
+                        string stStr = ReadDirectChildText(gen, "Start");
+                        string duStr = ReadDirectChildText(gen, "Duration");
+                        int st, du;
+                        if (!int.TryParse(stStr ?? "", out st) || !int.TryParse(duStr ?? "", out du))
+                            continue;
+
+                        string uid = NormUid(gen.GetAttribute("DbId"));
+                        string txt = ExtractGeneratorText(gen);
+
+                        if (!string.IsNullOrEmpty(uid) && apiByUid.ContainsKey(uid))
+                        {
+                            ApiSubItem matchedApi = apiByUid[uid];
+                            if (!offsetDetermined)
+                            {
+                                frameOffset = matchedApi.Sf - st;
+                                offsetDetermined = true;
+                            }
+                            if (string.IsNullOrEmpty(txt) || txt == "Subtitle")
+                            {
+                                if (!string.IsNullOrEmpty(matchedApi.Text))
+                                    txt = matchedApi.Text;
+                            }
+                        }
+
+                        XmlNode container = gen.ParentNode;
+                        if (container != null && container.Name == "Element" && container.ParentNode != null)
+                            container = container.ParentNode;
+                        if (container == null) container = trackEl;
+
+                        if (!containerIds.ContainsKey(container))
+                            containerIds[container] = nextContainerId++;
+
+                        string customRegName = "";
+                        if (container != trackEl && container != subVec)
+                        {
+                            XmlElement ce = container as XmlElement;
+                            string rn = ReadDirectChildText(ce, "Name");
+                            if (string.IsNullOrEmpty(rn)
+                                && container.ParentNode != null
+                                && container.ParentNode != trackEl
+                                && container.ParentNode != subVec
+                                && container.ParentNode.Name != "Sm2TiTrack")
+                            {
+                                rn = ReadDirectChildText(container.ParentNode as XmlElement, "Name");
+                            }
+                            if (!string.IsNullOrEmpty(rn) && !string.Equals(rn.Trim(), "Subtitle", StringComparison.OrdinalIgnoreCase))
+                                customRegName = rn.Trim();
+                        }
+
+                        string scalarTag = DetectScalarRegionTag(gen);
+                        string groupKey = "C" + containerIds[container].ToString() + "|" + scalarTag;
+
+                        ParsedGenItem item = new ParsedGenItem();
+                        item.TrackIdx = mappedTrackIdx;
+                        item.GroupKey = groupKey;
+                        item.CustomRegionName = customRegName;
+                        item.Uid = uid;
+                        item.Sf = st;
+                        item.Ef = st + Math.Max(1, du);
+                        item.Text = txt ?? "";
+                        itemsByTrack[mappedTrackIdx].Add(item);
+                    }
+
+                    if (trackEl.Name == "Sm2TiGenerator") break;
+                }
+
+                if (frameOffset != 0)
+                {
+                    foreach (KeyValuePair<int, List<ParsedGenItem>> kv in itemsByTrack)
+                    {
+                        foreach (ParsedGenItem it in kv.Value)
+                        {
+                            it.Sf += frameOffset;
+                            it.Ef += frameOffset;
+                        }
+                    }
+                }
+
+                List<string> outLines = new List<string>();
+                int totalSubs = 0;
+                int totalRegions = 0;
+
+                List<int> sortedTrackNums = new List<int>(itemsByTrack.Keys);
+                foreach (int apiT in apiTracks.Keys)
+                {
+                    if (!sortedTrackNums.Contains(apiT)) sortedTrackNums.Add(apiT);
+                }
+                sortedTrackNums.Sort();
+
+                foreach (int tIdx in sortedTrackNums)
+                {
+                    List<ParsedGenItem> tItems = itemsByTrack.ContainsKey(tIdx) ? itemsByTrack[tIdx] : new List<ParsedGenItem>();
+                    bool tEnabled = apiTracks.ContainsKey(tIdx) ? apiTracks[tIdx].Enabled : true;
+                    string tName = (apiTracks.ContainsKey(tIdx) && !string.IsNullOrEmpty(apiTracks[tIdx].Name))
+                        ? apiTracks[tIdx].Name
+                        : ("ST" + tIdx.ToString());
+
+                    List<ApiSubItem> trackApiList = new List<ApiSubItem>();
+                    foreach (ApiSubItem ai in allApiItems)
+                    {
+                        if (ai.TrackIdx == tIdx) trackApiList.Add(ai);
+                    }
+
+                    foreach (ParsedGenItem pi in tItems)
+                    {
+                        if (!string.IsNullOrEmpty(pi.Uid) && apiByUid.ContainsKey(pi.Uid) && apiByUid[pi.Uid].TrackIdx == tIdx)
+                        {
+                            pi.MatchedApi = true;
+                            apiByUid[pi.Uid].Matched = true;
+                        }
+                    }
+                    foreach (ApiSubItem ai in trackApiList)
+                    {
+                        if (ai.Matched) continue;
+                        foreach (ParsedGenItem pi in tItems)
+                        {
+                            if (!pi.MatchedApi && pi.Sf == ai.Sf && pi.Ef == ai.Ef)
+                            {
+                                pi.MatchedApi = true;
+                                ai.Matched = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    List<string> distinctGroups = new List<string>();
+                    foreach (ParsedGenItem pi in tItems)
+                    {
+                        if (!distinctGroups.Contains(pi.GroupKey))
+                            distinctGroups.Add(pi.GroupKey);
+                    }
+
+                    Dictionary<int, List<ParsedGenItem>> regionsMap = new Dictionary<int, List<ParsedGenItem>>();
+                    Dictionary<int, string> regionNames = new Dictionary<int, string>();
+
+                    if (distinctGroups.Count >= 2)
+                    {
+                        string apiGroup = null;
+                        foreach (ParsedGenItem pi in tItems)
+                        {
+                            if (pi.MatchedApi) { apiGroup = pi.GroupKey; break; }
+                        }
+                        if (apiGroup != null && distinctGroups[0] != apiGroup)
+                        {
+                            distinctGroups.Remove(apiGroup);
+                            distinctGroups.Insert(0, apiGroup);
+                        }
+
+                        for (int gi = 0; gi < distinctGroups.Count; gi++)
+                        {
+                            int rIdx = gi + 1;
+                            string gk = distinctGroups[gi];
+                            regionsMap[rIdx] = new List<ParsedGenItem>();
+                            string rName = "";
+                            foreach (ParsedGenItem pi in tItems)
+                            {
+                                if (pi.GroupKey == gk)
+                                {
+                                    pi.RegionIdx = rIdx;
+                                    regionsMap[rIdx].Add(pi);
+                                    if (string.IsNullOrEmpty(rName) && !string.IsNullOrEmpty(pi.CustomRegionName))
+                                        rName = pi.CustomRegionName;
+                                }
+                            }
+                            regionNames[rIdx] = !string.IsNullOrEmpty(rName) ? rName : ("区域 " + rIdx.ToString());
+                        }
+                    }
+                    else
+                    {
+                        List<ParsedGenItem> reg1 = new List<ParsedGenItem>();
+                        List<ParsedGenItem> extras = new List<ParsedGenItem>();
+                        foreach (ParsedGenItem pi in tItems)
+                        {
+                            if (pi.MatchedApi) reg1.Add(pi);
+                            else extras.Add(pi);
+                        }
+
+                        if (reg1.Count > 0 || (extras.Count == 0 && tItems.Count == 0))
+                        {
+                            regionsMap[1] = reg1;
+                            regionNames[1] = "区域 1";
+                            foreach (ParsedGenItem pi in reg1) pi.RegionIdx = 1;
+                        }
+
+                        if (extras.Count > 0)
+                        {
+                            extras.Sort(delegate(ParsedGenItem a, ParsedGenItem b)
+                            {
+                                if (a.Sf != b.Sf) return a.Sf.CompareTo(b.Sf);
+                                return a.Ef.CompareTo(b.Ef);
+                            });
+
+                            int baseReg = (reg1.Count > 0 || apiTracks.ContainsKey(tIdx)) ? 2 : 1;
+                            Dictionary<int, int> laneEnd = new Dictionary<int, int>();
+                            foreach (ParsedGenItem ex in extras)
+                            {
+                                int chosenReg = baseReg;
+                                while (laneEnd.ContainsKey(chosenReg) && ex.Sf < laneEnd[chosenReg])
+                                {
+                                    chosenReg++;
+                                }
+                                laneEnd[chosenReg] = ex.Ef;
+                                ex.RegionIdx = chosenReg;
+                                if (!regionsMap.ContainsKey(chosenReg))
+                                {
+                                    regionsMap[chosenReg] = new List<ParsedGenItem>();
+                                    regionNames[chosenReg] = !string.IsNullOrEmpty(ex.CustomRegionName)
+                                        ? ex.CustomRegionName
+                                        : ("区域 " + chosenReg.ToString());
+                                }
+                                regionsMap[chosenReg].Add(ex);
+                            }
+                        }
+                    }
+
+                    List<int> sortedRegNums = new List<int>(regionsMap.Keys);
+                    sortedRegNums.Sort();
+
+                    foreach (int rIdx in sortedRegNums)
+                    {
+                        List<ParsedGenItem> rList = regionsMap[rIdx];
+                        if (rList.Count == 0 && sortedRegNums.Count > 1) continue;
+
+                        rList.Sort(delegate(ParsedGenItem a, ParsedGenItem b)
+                        {
+                            if (a.Sf != b.Sf) return a.Sf.CompareTo(b.Sf);
+                            return a.Ef.CompareTo(b.Ef);
+                        });
+
+                        totalRegions++;
+                        outLines.Add(string.Format(
+                            "REGION\t{0}\t{1}\t{2}\t{3}\t{4}\t{5}",
+                            tIdx, rIdx, tEnabled ? "1" : "0",
+                            EscapeTsv(tName), EscapeTsv(regionNames[rIdx]), rList.Count
+                        ));
+
+                        foreach (ParsedGenItem item in rList)
+                        {
+                            totalSubs++;
+                            outLines.Add(string.Format(
+                                "SUB\t{0}\t{1}\t{2}\t{3}\t{4}\t{5}",
+                                tIdx, rIdx, item.Uid ?? "", item.Sf, item.Ef, EscapeTsv(item.Text)
+                            ));
+                        }
+                    }
+                }
+
+                File.WriteAllLines(outPath, outLines.ToArray(), new UTF8Encoding(false));
+                File.WriteAllText(statusPath, string.Format("OK|{0}|{1}", totalSubs, totalRegions), new UTF8Encoding(false));
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                try { File.WriteAllText(statusPath, "ERR|" + ex.Message, new UTF8Encoding(false)); } catch { }
+                return 2;
+            }
         }
     }
 
@@ -1155,6 +2772,9 @@ namespace ResolveSubHotkeysApp
         private volatile IntPtr _resolveHwnd = IntPtr.Zero;
         private volatile int _lastCapCX = 0;
         private volatile int _lastCapCY = 0;
+        private volatile bool _captionDirty = false;
+        private volatile int _lastCaptionEditTick = 0;
+        private string _lastInspectorCaption = null;
 
         private volatile bool _physLShift = false;
         private volatile bool _physRShift = false;
@@ -1280,7 +2900,7 @@ namespace ResolveSubHotkeysApp
         {
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
             AutoScaleMode = AutoScaleMode.None;
-            Text = "达芬奇字幕快捷键助手 V4.1";
+            Text = "达芬奇字幕快捷键助手 " + AppInfo.Version;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1521,7 +3141,7 @@ namespace ResolveSubHotkeysApp
 
             _tray = new NotifyIcon();
             _tray.Icon = _customIcon;
-            _tray.Text = "达芬奇字幕快捷键助手 V4.1";
+            _tray.Text = "达芬奇字幕快捷键助手 " + AppInfo.Version;
             _tray.ContextMenu = menu;
             _tray.DoubleClick += (s, e) => ShowPanelToFront();
             UpdateTrayVisibility();
@@ -2012,9 +3632,14 @@ namespace ResolveSubHotkeysApp
                             }
                             if (_cfg.HkNewline.Matches(ctrl, alt, shift, win, vk))
                             {
+                                _captionDirty = true;
+                                _lastCaptionEditTick = Environment.TickCount;
                                 EnqueueAction(PendingAction.Newline);
                                 return (IntPtr)1;
                             }
+                            _captionDirty = true;
+                            _lastCaptionEditTick = Environment.TickCount;
+                            _actionWake.Set();
                         }
                         else if (_resolveIsFg && !_inCaptionBox)
                         {
@@ -2093,6 +3718,11 @@ namespace ResolveSubHotkeysApp
                 if (_resolveRunning && !_paused)
                 {
                     RefreshForegroundAndCaptionState();
+                    if (_captionDirty && unchecked((uint)(Environment.TickCount - _lastCaptionEditTick)) >= 900U)
+                    {
+                        _captionDirty = false;
+                        EmitViewerIpc("drt_resync");
+                    }
                 }
                 else
                 {
@@ -2187,12 +3817,47 @@ namespace ResolveSubHotkeysApp
                 {
                     _lastCapCX = cx;
                     _lastCapCY = cy;
+                    string capVal = TryReadUiaText(foc);
+                    if (capVal != null && capVal != _lastInspectorCaption)
+                    {
+                        _lastInspectorCaption = capVal;
+                        string esc = DrtSubtitleReader.EscapeTsv(capVal);
+                        if (_captionDirty)
+                            EmitViewerIpc("live_caption|" + esc);
+                        else
+                            EmitViewerIpc("focus_caption|" + esc);
+                    }
                 }
             }
             catch
             {
                 _inCaptionBox = false;
             }
+        }
+
+        private static string TryReadUiaText(AutomationElement el)
+        {
+            if (el == null) return null;
+            try
+            {
+                object vpObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj) && vpObj != null)
+                {
+                    return ((ValuePattern)vpObj).Current.Value;
+                }
+            }
+            catch { }
+            try
+            {
+                object tpObj;
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj) && tpObj != null)
+                {
+                    string t = ((TextPattern)tpObj).DocumentRange.GetText(4096);
+                    if (t != null) return t.TrimEnd('\r', '\n');
+                }
+            }
+            catch { }
+            return null;
         }
 
         private void ExecutePendingAction(PendingAction act)
@@ -2320,7 +3985,19 @@ namespace ResolveSubHotkeysApp
                 }
 
                 RestoreHeldPhysicalModifiers();
-                EmitViewerIpc(dir > 0 ? "resolve_nav_next" : "resolve_nav_prev");
+                string navCap = null;
+                try
+                {
+                    Thread.Sleep(15);
+                    navCap = TryReadUiaText(AutomationElement.FocusedElement);
+                    if (navCap != null) _lastInspectorCaption = navCap;
+                }
+                catch { }
+
+                string navCmd = (dir > 0 ? "resolve_nav_next" : "resolve_nav_prev");
+                if (!string.IsNullOrEmpty(navCap))
+                    navCmd = navCmd + "|" + DrtSubtitleReader.EscapeTsv(navCap);
+                EmitViewerIpc(navCmd);
             }
             catch
             {
@@ -2545,8 +4222,8 @@ namespace ResolveSubHotkeysApp
 
     internal static class Program
     {
-        private const string MUTEX_NAME = @"Local\ResolveSubHotkeys_SingleInstance_V41";
-        private const string SHOW_EVT_NAME = @"Local\ResolveSubHotkeys_ShowPanel_V41";
+        private const string MUTEX_NAME = @"Local\ResolveSubHotkeys_SingleInstance";
+        private const string SHOW_EVT_NAME = @"Local\ResolveSubHotkeys_ShowPanel";
 
         [STAThread]
         public static int Main(string[] args)
@@ -2554,6 +4231,10 @@ namespace ResolveSubHotkeysApp
             if (args != null && args.Length >= 5 && string.Equals(args[0], "--fill-gaps", StringComparison.OrdinalIgnoreCase))
             {
                 return DrtGapFiller.Run(args[1], args[2], args[3], args[4]);
+            }
+            if (args != null && args.Length >= 5 && string.Equals(args[0], "--read-drt", StringComparison.OrdinalIgnoreCase))
+            {
+                return DrtSubtitleReader.Run(args[1], args[2], args[3], args[4]);
             }
 
             NativeMethods.SetProcessDPIAware();

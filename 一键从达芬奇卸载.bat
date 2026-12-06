@@ -20,7 +20,7 @@ $regPath    = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $regName    = "ResolveSubHotkeysWatcher"
 
 Write-Host "================================================================" -ForegroundColor Cyan
-Write-Host "  DaVinci Resolve SubEditor V4.2 - 一键卸载工具" -ForegroundColor Cyan
+Write-Host "  DaVinci Resolve SubEditor V4.3 - 一键卸载工具" -ForegroundColor Cyan
 Write-Host "================================================================" -ForegroundColor Cyan
 Write-Host ("  目标目录 : {0}" -f $utilityDir) -ForegroundColor DarkGray
 Write-Host ""
@@ -97,10 +97,12 @@ try {
         Remove-Item -Path $ipcFile -Force -ErrorAction SilentlyContinue
         Write-Host "  [OK] 已删除临时通信文件 resolve_subviewer_ipc.txt" -ForegroundColor Green
     }
-    $gapTemps = Get-ChildItem -Path $tempDir -Filter "subviewer_gap_*" -ErrorAction SilentlyContinue
-    if ($gapTemps) {
-        $gapTemps | Remove-Item -Force -ErrorAction SilentlyContinue
-        Write-Host ("  [OK] 已清理 {0} 个临时缓存文件" -f $gapTemps.Count) -ForegroundColor Green
+    $subTemps = @()
+    $subTemps += Get-ChildItem -Path $tempDir -Filter "subviewer_gap_*" -ErrorAction SilentlyContinue
+    $subTemps += Get-ChildItem -Path $tempDir -Filter "subviewer_reg_*" -ErrorAction SilentlyContinue
+    if ($subTemps.Count -gt 0) {
+        $subTemps | Remove-Item -Force -ErrorAction SilentlyContinue
+        Write-Host ("  [OK] 已清理 {0} 个临时缓存文件" -f $subTemps.Count) -ForegroundColor Green
     }
 
     if ($removeConfig) {
